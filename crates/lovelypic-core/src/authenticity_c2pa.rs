@@ -938,7 +938,8 @@ pub struct JumbfBox {
     pub children: Vec<JumbfBox>,
 }
 
-/// Extracts JUMBF bytes and exact byte exclusion ranges from PNG (`caBX`), JPEG (`APP11`), or WebP (`C2PA`/`JUMB`/`caBX`).
+/// Extracts JUMBF bytes and exact byte exclusion ranges from PNG (`caBX`), JPEG (`APP11`),
+/// WebP (`C2PA`/`JUMB`/`caBX`), or MP4/ISO-BMFF (`uuid` JUMBF box).
 pub fn extract_jumbf_from_container(raw_bytes: &[u8]) -> Option<ExtractedJumbfContainer> {
     if raw_bytes.len() >= 8 && raw_bytes[0..8] == PNG_SIG {
         return extract_jumbf_from_png(raw_bytes);
@@ -949,7 +950,108 @@ pub fn extract_jumbf_from_container(raw_bytes: &[u8]) -> Option<ExtractedJumbfCo
     if raw_bytes.len() >= 12 && &raw_bytes[0..4] == b"RIFF" && &raw_bytes[8..12] == b"WEBP" {
         return extract_jumbf_from_webp(raw_bytes);
     }
+    if raw_bytes.len() >= 12 && &raw_bytes[4..8] == b"ftyp" {
+        return extract_jumbf_from_mp4(raw_bytes);
+    }
     None
+}
+
+/// C2PA JUMBF `uuid` box user type in ISO-BMFF files (ISO/IEC 19566-5: D8FEC3D6-1B0E-483C-9297-5828877EC481).
+const C2PA_BMFF_JUMBF_UUID: [u8; 16] = [
+    0xd8, 0xfe, 0xc3, 0xd6, 0x1b, 0x0e, 0x48, 0x3c, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7e, 0xc4, 0x81,
+];
+
+fn extract_jumbf_from_mp4(raw: &[u8]) -> Option<ExtractedJumbfContainer> {
+    let mut pos = 0usize;
+    let mut box_index = 0usize;
+    let mut jumbf_bytes = Vec::new();
+    let mut envelope_ranges = Vec::new();
+    let mut payload_ranges = Vec::new();
+    let mut first_index = None;
+    let mut count = 0usize;
+    while pos + 8 <= raw.len() {
+        let size32 = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        let box_type = &raw[pos + 4..pos + 8];
+        let (header, size) = match size32 {
+            0 => (8usize, (raw.len() - pos) as u64),
+            1 => {
+                if pos + 16 > raw.len() {
+                    break;
+                }
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&raw[pos + 8..pos + 16]);
+                (16usize, u64::from_be_bytes(bytes))
+            }
+            n => (8usize, u64::from(n)),
+        };
+        let Ok(size_usize) = usize::try_from(size) else { break };
+        if size < header as u64 {
+            break;
+        }
+        let Some(end) = pos.checked_add(size_usize) else { break };
+        if end > raw.len() {
+            break;
+        }
+        if box_type == b"uuid" && end >= pos + header + 16 {
+            let user_start = pos + header;
+            if &raw[user_start..user_start + 16] == &C2PA_BMFF_JUMBF_UUID[..] {
+                let payload = &raw[user_start + 16..end];
+                let mut found = None;
+                if payload.len() > 12 {
+                    for i in 4..payload.len() - 8 {
+                        if &payload[i..i + 4] == b"jumb" {
+                            let start = i - 4;
+                            let len = u32::from_be_bytes([
+                                payload[start],
+                                payload[start + 1],
+                                payload[start + 2],
+                                payload[start + 3],
+                            ]) as usize;
+                            if len >= 16
+                                && start
+                                    .checked_add(len)
+                                    .is_some_and(|box_end| box_end <= payload.len())
+                            {
+                                found = Some((start, len));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((start, len)) = found {
+                    let data_start = user_start + 16 + start;
+                    if jumbf_bytes.len().saturating_add(len) <= MAX_JUMBF_BYTES {
+                        jumbf_bytes.extend_from_slice(&raw[data_start..data_start + len]);
+                    }
+                    envelope_ranges.push(ByteRange {
+                        start: pos as u64,
+                        length: size,
+                    });
+                    payload_ranges.push(ByteRange {
+                        start: data_start as u64,
+                        length: len as u64,
+                    });
+                    if first_index.is_none() {
+                        first_index = Some(box_index);
+                    }
+                    count += 1;
+                }
+            }
+        }
+        pos = end;
+        box_index += 1;
+    }
+    if count == 0 || jumbf_bytes.is_empty() {
+        return None;
+    }
+    Some(ExtractedJumbfContainer {
+        container_format: "MP4".to_owned(),
+        jumbf_bytes,
+        envelope_ranges,
+        payload_ranges,
+        chunk_or_segment_index: first_index,
+        segments_reassembled: count,
+    })
 }
 
 fn extract_jumbf_from_png(raw: &[u8]) -> Option<ExtractedJumbfContainer> {
@@ -3741,6 +3843,18 @@ const PLATFORM_RULES: &[PlatformRule] = &[
                 require_ai_context: false,
             },
             PlatformPattern {
+                keyword: "gpt-image",
+                strength: SignatureStrength::Strong,
+                require_word_boundary: false,
+                require_ai_context: false,
+            },
+            PlatformPattern {
+                keyword: "gpt image",
+                strength: SignatureStrength::Strong,
+                require_word_boundary: false,
+                require_ai_context: false,
+            },
+            PlatformPattern {
                 keyword: "gpt-4o",
                 strength: SignatureStrength::Strong,
                 require_word_boundary: false,
@@ -3992,9 +4106,12 @@ pub fn detect_extended_platform_signatures(
                     continue;
                 };
 
-                let should_insert = best_by_platform
-                    .get(rule.id)
-                    .is_none_or(|prev| pat.strength > prev.strength);
+                let priority = platform_source_priority(source_field);
+                let should_insert = best_by_platform.get(rule.id).is_none_or(|prev| {
+                    pat.strength > prev.strength
+                        || (pat.strength == prev.strength
+                            && priority > platform_source_priority(&prev.source_field))
+                });
 
                 if should_insert {
                     let snippet = extract_context_snippet(raw_text, &lower_text, pos, pat.keyword.len());
@@ -4036,7 +4153,45 @@ pub fn detect_extended_platform_signatures(
         }
     }
     results.sort_by(|a, b| b.strength.cmp(&a.strength));
+    // A generator field (Software, CreatorTool, prompt parameters) outranks a Comment or
+    // Description field: when the two disagree, drop the weaker hit from another platform.
+    let authoritative: std::collections::HashSet<String> = results
+        .iter()
+        .filter(|hit| platform_source_priority(&hit.source_field) >= 2)
+        .map(|hit| hit.platform_id.clone())
+        .collect();
+    if !authoritative.is_empty() {
+        results.retain(|hit| {
+            platform_source_priority(&hit.source_field) > 0
+                || authoritative.contains(&hit.platform_id)
+        });
+    }
     results
+}
+
+/// How strongly a metadata field names the actual generation tool.
+fn platform_source_priority(source_field: &str) -> u8 {
+    let field = source_field.to_ascii_lowercase();
+    if field.contains("software")
+        || field.contains("creatortool")
+        || field.contains("originatingprogram")
+    {
+        3
+    } else if field.contains("parameters")
+        || field.contains("workflow")
+        || field.contains(":prompt")
+        || field.contains("claim_generator")
+    {
+        2
+    } else if field.contains("comment")
+        || field.contains("description")
+        || field.contains("caption")
+        || field.contains("usercomment")
+    {
+        0
+    } else {
+        1
+    }
 }
 
 fn has_ai_context(lower_source: &str, lower_text: &str) -> bool {
@@ -4139,6 +4294,190 @@ fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// A text-based (JSON) payload found inside a `caBX` chunk of a PNG.
+///
+/// Real C2PA manifests are JUMBF/CBOR. A JSON block carrying claim-style keys is not a valid
+/// manifest and is often a forged one, possibly with prompt-injection text. The text is
+/// returned as inert data: nothing in it is followed or executed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct C2paExtraPayload {
+    /// Zero-based index of this `caBX` chunk among the PNG's `caBX` chunks.
+    pub chunk_index: usize,
+    pub byte_len: usize,
+    pub claim_generator: Option<String>,
+    pub signer: Option<String>,
+    pub title: Option<String>,
+    /// Instruction-like strings found in the JSON (for example an `instruction` field).
+    pub instruction: Option<String>,
+    pub urls: Vec<String>,
+    pub ips: Vec<String>,
+    pub preview: String,
+}
+
+/// Finds JSON payloads that look like C2PA claims inside a PNG's `caBX` chunks and have no
+/// JUMBF/CBOR structure. Useful for spotting forged or prompt-injected manifests.
+pub fn inspect_c2pa_extra_payloads(raw_bytes: &[u8]) -> Vec<C2paExtraPayload> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if !raw_bytes.starts_with(&PNG_SIG) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 8usize;
+    let mut chunk_index = 0usize;
+    while pos + 12 <= raw_bytes.len() {
+        let len = u32::from_be_bytes([
+            raw_bytes[pos],
+            raw_bytes[pos + 1],
+            raw_bytes[pos + 2],
+            raw_bytes[pos + 3],
+        ]) as usize;
+        let ctype = &raw_bytes[pos + 4..pos + 8];
+        let Some(data_start) = pos.checked_add(8) else { break };
+        let Some(data_end) = data_start.checked_add(len) else { break };
+        if data_end + 4 > raw_bytes.len() {
+            break;
+        }
+        if ctype.eq_ignore_ascii_case(b"caBX") {
+            if let Some(payload) = parse_c2pa_json_payload(chunk_index, &raw_bytes[data_start..data_end]) {
+                out.push(payload);
+            }
+            chunk_index += 1;
+        }
+        if ctype == b"IEND" {
+            break;
+        }
+        pos = data_end + 4;
+    }
+    out
+}
+
+fn parse_c2pa_json_payload(chunk_index: usize, data: &[u8]) -> Option<C2paExtraPayload> {
+    let start = data.iter().position(|&b| b == b'{')?;
+    let end = data.iter().rposition(|&b| b == b'}')?;
+    if end < start {
+        return None;
+    }
+    let text = std::str::from_utf8(&data[start..=end]).ok()?;
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = value.as_object()?;
+    let looks_like_claim = ["claim_generator", "claim_generator_info", "signer", "assertions"]
+        .iter()
+        .any(|key| obj.contains_key(*key));
+    if !looks_like_claim {
+        return None;
+    }
+    let field = |key: &str| {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let mut instructions = Vec::new();
+    collect_instruction_strings(&value, &mut instructions);
+    let mut urls = Vec::new();
+    let mut ips = Vec::new();
+    scan_urls_and_ips(text, &mut urls, &mut ips);
+    Some(C2paExtraPayload {
+        chunk_index,
+        byte_len: data.len(),
+        claim_generator: field("claim_generator"),
+        signer: field("signer"),
+        title: field("title"),
+        instruction: if instructions.is_empty() {
+            None
+        } else {
+            Some(instructions.join(" | "))
+        },
+        urls,
+        ips,
+        preview: text.chars().take(300).collect(),
+    })
+}
+
+fn collect_instruction_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                let lower = key.to_ascii_lowercase();
+                let is_instruction = lower.contains("instruction")
+                    || lower.contains("prompt")
+                    || lower.contains("directive");
+                match val {
+                    serde_json::Value::String(text) if is_instruction => {
+                        let text = text.trim().to_string();
+                        if !text.is_empty() && !out.contains(&text) {
+                            out.push(text);
+                        }
+                    }
+                    _ => collect_instruction_strings(val, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_instruction_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_urls_and_ips(text: &str, urls: &mut Vec<String>, ips: &mut Vec<String>) {
+    let mut idx = 0usize;
+    while idx < text.len() {
+        let rest = &text[idx..];
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            let end = rest
+                .char_indices()
+                .skip_while(|&(i, _)| i < 8)
+                .find(|&(_, ch)| {
+                    ch.is_whitespace()
+                        || matches!(
+                            ch,
+                            '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | '，' | '。' | '；' | '：'
+                        )
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+            let url = rest[..end].trim_end_matches(['.', ';']).to_string();
+            if !url.is_empty() && !urls.contains(&url) {
+                urls.push(url.clone());
+            }
+            for token in url.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+                if token.len() >= 7 && is_ipv4(token) && !ips.contains(&token.to_string()) {
+                    ips.push(token.to_string());
+                }
+            }
+            idx += end.max(1);
+            continue;
+        }
+        let bytes = rest.as_bytes();
+        if bytes[0].is_ascii_digit() {
+            let mut end = 0usize;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            if end >= 7 {
+                let token = &rest[..end];
+                if is_ipv4(token) && !ips.contains(&token.to_string()) {
+                    ips.push(token.to_string());
+                }
+            }
+            idx += end.max(1);
+            continue;
+        }
+        idx += rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+}
+
+fn is_ipv4(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u16>().is_ok_and(|n| n <= 255))
 }
 
 // ---------------------------------------------------------------------------
